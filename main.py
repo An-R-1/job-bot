@@ -1,4 +1,4 @@
-"""Telegram-бот: шукає вакансії на DOU і надсилає нові. Тільки стандартна бібліотека."""
+"""Telegram-бот: шукає вакансії на DOU та Djinni і надсилає нові. Тільки стандартна бібліотека."""
 import html
 import json
 import os
@@ -9,7 +9,10 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-FEEDS = ["https://jobs.dou.ua/vacancies/feeds/?exp=0-1"]  # досвід до 1 року
+SOURCES = {
+    "DOU": "https://jobs.dou.ua/vacancies/feeds/?exp=0-1",  # досвід до 1 року
+    "Djinni": "https://djinni.co/jobs/rss/",
+}
 CHECK_EVERY = 30 * 60  # секунд між перевірками
 MAX_PER_CHECK = 10
 LOCATIONS = ("віддалено", "львів")
@@ -40,16 +43,30 @@ DATA_DIR = Path(os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "."))
 SEEN_FILE = DATA_DIR / "seen.json"
 
 
+def position_fits(position):
+    if any(re.search(w, position, re.IGNORECASE) for w in STOP_WORDS):
+        return False
+    return any(re.search(w, position, re.IGNORECASE) for w in KEYWORDS)
+
+
 def matches(title):
+    """DOU: «Посада в Компанія, зарплата, місто»."""
     position, sep, rest = title.rpartition(" в ")
     if not sep:
         return False
     places = [p.strip().lower() for p in rest.split(",")[1:]]
     if not any(loc in place for place in places for loc in LOCATIONS):
         return False
-    if any(re.search(w, position, re.IGNORECASE) for w in STOP_WORDS):
+    return position_fits(position)
+
+
+def matches_djinni(title, description):
+    """Djinni не має окремих полів міста й досвіду, тому шукаємо в описі."""
+    if re.search(r"middle|strong", title, re.IGNORECASE):
         return False
-    return any(re.search(w, position, re.IGNORECASE) for w in KEYWORDS)
+    if not re.search(r"remote|віддален|дистанц|удал[её]н|lviv|львів|львов", description, re.IGNORECASE):
+        return False
+    return position_fits(title)
 
 
 def parse_feed(xml_bytes):
@@ -58,12 +75,16 @@ def parse_feed(xml_bytes):
         title = html.unescape(item.findtext("title", "")).replace("\xa0", " ").strip()
         link = item.findtext("link", "").split("?")[0].strip()
         if title and link:
-            jobs.append((title, link))
+            jobs.append((title, link, item.findtext("description", "")))
     return jobs
 
 
 def fetch(url):
-    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (job-bot)"})
+    headers = {
+        "User-Agent": "job-bot/1.1 (+https://github.com/An-R-1/job-bot)",
+        "Accept": "application/rss+xml, application/xml",
+    }
+    request = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(request, timeout=30) as response:
         return response.read()
 
@@ -87,20 +108,28 @@ def load_seen():
 
 
 def check(seen):
-    """Надсилає нові вакансії. Повертає, скільки надіслано."""
-    sent = 0
-    for feed in FEEDS:
-        for title, link in parse_feed(fetch(feed)):
+    """Надсилає нові вакансії. Повертає (скільки надіслано, список помилок)."""
+    sent, errors = 0, []
+    for name, url in SOURCES.items():
+        try:
+            jobs = parse_feed(fetch(url))
+        except Exception as error:  # одне джерело не повинно зупиняти інші
+            errors.append(f"{name}: {error}")
+            print("Помилка джерела", errors[-1], flush=True)
+            continue
+        print(f"{name}: отримано {len(jobs)} вакансій", flush=True)
+        for title, link, description in jobs:
             if sent >= MAX_PER_CHECK:
-                return sent
-            if link in seen or not matches(title):
+                return sent, errors
+            fits = matches(title) if name == "DOU" else matches_djinni(title, description)
+            if link in seen or not fits:
                 continue
             send(CHAT_ID, f"💼 {title}\n{link}")
             seen.add(link)
             SEEN_FILE.write_text(json.dumps(sorted(seen)))
             sent += 1
             time.sleep(1)
-    return sent
+    return sent, errors
 
 
 def handle(update, seen):
@@ -114,10 +143,14 @@ def handle(update, seen):
     elif chat_id != CHAT_ID:
         return  # бот відповідає тільки власнику
     elif text.startswith("/check"):
-        if not check(seen):
-            send(CHAT_ID, "Нових вакансій поки нема.")
+        send(CHAT_ID, "Перевіряю…")
+        sent, errors = check(seen)
+        report = f"Готово. Нових вакансій: {sent}."
+        if errors:
+            report += "\nНе відповіли:\n" + "\n".join(errors)
+        send(CHAT_ID, report)
     else:
-        send(CHAT_ID, "Я надсилаю нові вакансії з DOU. /check — перевірити зараз.")
+        send(CHAT_ID, "Я надсилаю нові вакансії з DOU та Djinni. /check — перевірити зараз.")
 
 
 def main():
@@ -129,7 +162,7 @@ def main():
         try:
             if CHAT_ID and time.time() >= next_check:
                 next_check = time.time() + CHECK_EVERY
-                print("Надіслано:", check(seen), flush=True)
+                print("Надіслано:", check(seen)[0], flush=True)
             # довге опитування: тримає зв'язок, щоб Railway не приспав бота
             for update in api("getUpdates", offset=offset, timeout=50):
                 offset = update["update_id"] + 1
