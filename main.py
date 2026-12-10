@@ -83,8 +83,8 @@ def is_fresh(date):
 
 
 def search(query, extra):
-    params = urllib.parse.urlencode({"keyWords": query, "count": 100, **extra})
-    data = json.loads(fetch(f"https://api.rabota.ua/vacancy/search?{params}"))
+    params = urllib.parse.urlencode({"keyWords": query, **extra})
+    data = json.loads(fetch(f"https://api.robota.ua/vacancy/search?{params}"))
     jobs = []
     for item in data["documents"]:
         date = str(item.get("date") or "")[:19]
@@ -93,7 +93,7 @@ def search(query, extra):
         company_id = item.get("notebookId") or item.get("companyId") or 0
         title = html.unescape(item.get("name") or "")
         description = re.sub(r"<[^>]+>", " ", html.unescape(item.get("shortDescription") or ""))
-        details = [item.get("companyName"), item.get("cityName")]
+        details = [item.get("companyName")]
         if item.get("salary"):
             details.append(f"{item['salary']} грн")
         link = f"https://robota.ua/company{company_id}/vacancy{item['id']}"
