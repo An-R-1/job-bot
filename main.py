@@ -37,6 +37,12 @@ KEYWORDS = [
 # Що відкидаємо, навіть якщо слово вище збіглося
 STOP_WORDS = [r"senior", r"\blead\b", r"\bhead\b", r"architect", r"content", r"контент", r"\bsmm\b"]
 
+# Казино та ставки не показуємо
+BAD_TOPICS = r"gambling|betting|casino|i-?gaming|гемблінг|гемблинг|казино|беттинг|букмекер"
+# Явна вимога досвіду від 1 року («досвід від 2 років», «3+ years of experience»)
+YEARS = r"(?<![\d.,])[1-9]\+?\s*(?:-х\s*)?(?:рок|рік|р\.|год|лет|year)"
+EXPERIENCE = rf"(?:досвід|опыт|experience)[^.;\n]{{0,40}}?{YEARS}|{YEARS}[^.;\n]{{0,40}}?(?:досвід|опыт|experience)"
+
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHAT_ID = os.environ.get("CHAT_ID", "")
 DATA_DIR = Path(os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "."))
@@ -57,12 +63,19 @@ def matches(title):
     places = [p.strip().lower() for p in rest.split(",")[1:]]
     if not any(loc in place for place in places for loc in LOCATIONS):
         return False
+    if re.search(BAD_TOPICS, title, re.IGNORECASE):
+        return False
     return position_fits(position)
 
 
 def matches_djinni(title, description):
     """Djinni не має окремих полів міста й досвіду, тому шукаємо в описі."""
+    description = re.sub(r"<[^>]+>", "\n", html.unescape(description)).replace("\xa0", " ")
     if re.search(r"middle|strong", title, re.IGNORECASE):
+        return False
+    if re.search(BAD_TOPICS, f"{title} {description}", re.IGNORECASE):
+        return False
+    if re.search(EXPERIENCE, description, re.IGNORECASE):
         return False
     if not re.search(r"remote|віддален|дистанц|удал[её]н|lviv|львів|львов", description, re.IGNORECASE):
         return False
