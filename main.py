@@ -1,4 +1,4 @@
-"""Telegram-бот: шукає вакансії на DOU та Djinni і надсилає нові. Тільки стандартна бібліотека."""
+"""Telegram-бот: шукає вакансії на Robota.ua і надсилає нові. Тільки стандартна бібліотека."""
 import html
 import json
 import os
@@ -6,39 +6,46 @@ import re
 import time
 import urllib.parse
 import urllib.request
-import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta
 from pathlib import Path
 
-SOURCES = {
-    "DOU": "https://jobs.dou.ua/vacancies/feeds/?exp=0-1",  # досвід до 1 року
-    "Djinni": "https://djinni.co/jobs/rss/",
-}
+# Пошуки на Robota.ua: (запит, фільтр). scheduleId=3 віддалено, cityId=2 Львів
+REMOTE, LVIV = {"scheduleId": 3}, {"cityId": 2}
+SEARCHES = [
+    ("оператор чату", REMOTE),
+    ("менеджер маркетплейсів", REMOTE),
+    ("копірайтер", REMOTE),
+    ("оператор комп'ютерного набору", REMOTE),
+    ("технічна підтримка", REMOTE),
+    ("віртуальний асистент", REMOTE),
+    ("технічна підтримка", LVIV),
+    ("системний адміністратор", LVIV),
+    ("тестувальник", LVIV),
+    ("маркетплейс", LVIV),
+]
 CHECK_EVERY = 30 * 60  # секунд між перевірками
 MAX_PER_CHECK = 10
-LOCATIONS = ("віддалено", "львів")
+MAX_AGE_DAYS = 7  # старіші вакансії не показуємо
 
-# Які посади шукаємо (регулярні вирази, регістр не важливий)
+# Назва вакансії має містити щось із цього
 KEYWORDS = [
-    r"copywriter", r"копірайтер",
-    r"chat[ -]?bot", r"чат[ -]?бот",
-    r"no[ -]?code", r"n8n", r"zapier",
-    r"python",
-    r"wordpress", r"tilda", r"webflow", r"верстальник",
-    r"\bqa\b", r"tester", r"тестувальник",
-    r"support", r"help[ -]?desk", r"підтримк",
-    r"sys(tem)?[ -]?admin", r"системн\w+ адмін",
-    r"project coordinator", r"junior (pm\b|project manager)",
-    r"assistant", r"асистент",
-    r"data (entry|analyst)", r"excel",
-    r"marketplace", r"маркетплейс",
-    r"таргетолог", r"targetolog", r"media buyer",
-    r"chat (operator|manager)", r"оператор чат",
+    r"копірайт", r"копирайт", r"copywriter",
+    r"чат", r"chat",
+    r"маркетплейс", r"marketplace",
+    r"підтримк", r"поддержк", r"support", r"help[ -]?desk",
+    r"сис\w*[ -]?адмін", r"системн\w+ (адмін|админ)", r"sys(tem)?[ -]?admin",
+    r"оператор (пк|комп|даних|баз|1[сc])", r"набору", r"data entry", r"excel",
+    r"тестувальник", r"тестировщик", r"\bqa\b",
+    r"віртуальн\w+ (асистент|помічник)", r"virtual assistant", r"асистент (проє?кт|менеджер)",
 ]
 # Що відкидаємо, навіть якщо слово вище збіглося
-STOP_WORDS = [r"senior", r"\blead\b", r"\bhead\b", r"architect", r"content", r"контент", r"\bsmm\b"]
-
-# Казино та ставки не показуємо
-BAD_TOPICS = r"gambling|betting|casino|i-?gaming|гемблінг|гемблинг|казино|беттинг|букмекер"
+STOP_WORDS = [
+    r"senior", r"middle", r"\blead\b", r"\bhead\b", r"керівник", r"начальник", r"старш", r"провідн",
+    r"таргет", r"target", r"media buy", r"content", r"контент", r"\bsmm\b", r"продаж", r"sales", r"водій",
+    r"англ", r"english", r"німец", r"german", r"польськ", r"polish",
+]
+# Казино, ставки та 18+ не показуємо
+BAD_TOPICS = r"gambling|betting|casino|i-?gaming|гемблінг|гемблинг|казино|беттинг|букмекер|18\+|dating|дейтинг|adult|chatter|чатер"
 # Явна вимога досвіду від 1 року («досвід від 2 років», «3+ years of experience»)
 YEARS = r"(?<![\d.,])[1-9]\+?\s*(?:-х\s*)?(?:рок|рік|р\.|год|лет|year)"
 EXPERIENCE = rf"(?:досвід|опыт|experience)[^.;\n]{{0,40}}?{YEARS}|{YEARS}[^.;\n]{{0,40}}?(?:досвід|опыт|experience)"
@@ -49,57 +56,49 @@ DATA_DIR = Path(os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "."))
 SEEN_FILE = DATA_DIR / "seen.json"
 
 
-def position_fits(position):
-    if any(re.search(w, position, re.IGNORECASE) for w in STOP_WORDS):
+def matches(title, description):
+    both = f"{title} {description}"
+    if re.search(BAD_TOPICS, both, re.IGNORECASE) or re.search(EXPERIENCE, description, re.IGNORECASE):
         return False
-    return any(re.search(w, position, re.IGNORECASE) for w in KEYWORDS)
-
-
-def matches(title):
-    """DOU: «Посада в Компанія, зарплата, місто»."""
-    position, sep, rest = title.rpartition(" в ")
-    if not sep:
+    if any(re.search(w, title, re.IGNORECASE) for w in STOP_WORDS):
         return False
-    places = [p.strip().lower() for p in rest.split(",")[1:]]
-    if not any(loc in place for place in places for loc in LOCATIONS):
-        return False
-    if re.search(BAD_TOPICS, title, re.IGNORECASE):
-        return False
-    return position_fits(position)
-
-
-def matches_djinni(title, description):
-    """Djinni не має окремих полів міста й досвіду, тому шукаємо в описі."""
-    description = re.sub(r"<[^>]+>", "\n", html.unescape(description)).replace("\xa0", " ")
-    if re.search(r"middle|strong", title, re.IGNORECASE):
-        return False
-    if re.search(BAD_TOPICS, f"{title} {description}", re.IGNORECASE):
-        return False
-    if re.search(EXPERIENCE, description, re.IGNORECASE):
-        return False
-    if not re.search(r"remote|віддален|дистанц|удал[её]н|lviv|львів|львов", description, re.IGNORECASE):
-        return False
-    return position_fits(title)
-
-
-def parse_feed(xml_bytes):
-    jobs = []
-    for item in ET.fromstring(xml_bytes).iter("item"):
-        title = html.unescape(item.findtext("title", "")).replace("\xa0", " ").strip()
-        link = item.findtext("link", "").split("?")[0].strip()
-        if title and link:
-            jobs.append((title, link, item.findtext("description", "")))
-    return jobs
+    return any(re.search(w, title, re.IGNORECASE) for w in KEYWORDS)
 
 
 def fetch(url):
     headers = {
-        "User-Agent": "job-bot/1.1 (+https://github.com/An-R-1/job-bot)",
-        "Accept": "application/rss+xml, application/xml",
+        "User-Agent": "job-bot/2.0 (+https://github.com/An-R-1/job-bot)",
+        "Accept": "application/json",
     }
     request = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(request, timeout=30) as response:
         return response.read()
+
+
+def is_fresh(date):
+    try:
+        return datetime.fromisoformat(date) >= datetime.now() - timedelta(days=MAX_AGE_DAYS)
+    except ValueError:
+        return False
+
+
+def search(query, extra):
+    params = urllib.parse.urlencode({"keyWords": query, "count": 100, **extra})
+    data = json.loads(fetch(f"https://api.rabota.ua/vacancy/search?{params}"))
+    jobs = []
+    for item in data["documents"]:
+        date = str(item.get("date") or "")[:19]
+        if not is_fresh(date):
+            continue
+        company_id = item.get("notebookId") or item.get("companyId") or 0
+        title = html.unescape(item.get("name") or "")
+        description = re.sub(r"<[^>]+>", " ", html.unescape(item.get("shortDescription") or ""))
+        details = [item.get("companyName"), item.get("cityName")]
+        if item.get("salary"):
+            details.append(f"{item['salary']} грн")
+        link = f"https://robota.ua/company{company_id}/vacancy{item['id']}"
+        jobs.append((title, link, description, ", ".join(d for d in details if d), date))
+    return jobs
 
 
 def api(method, **params):
@@ -121,27 +120,30 @@ def load_seen():
 
 
 def check(seen):
-    """Надсилає нові вакансії. Повертає (скільки надіслано, список помилок)."""
-    sent, errors = 0, []
-    for name, url in SOURCES.items():
+    """Надсилає нові вакансії, найсвіжіші першими. Повертає (скільки, помилки)."""
+    found, errors = {}, []
+    for query, extra in SEARCHES:
         try:
-            jobs = parse_feed(fetch(url))
-        except Exception as error:  # одне джерело не повинно зупиняти інші
-            errors.append(f"{name}: {error}")
-            print("Помилка джерела", errors[-1], flush=True)
+            jobs = search(query, extra)
+        except Exception as error:  # один пошук не повинен зупиняти інші
+            message = f"Robota.ua: {type(error).__name__} {error}"
+            if message not in errors:
+                errors.append(message)
+            print(query, message, flush=True)
             continue
-        print(f"{name}: отримано {len(jobs)} вакансій", flush=True)
-        for title, link, description in jobs:
-            if sent >= MAX_PER_CHECK:
-                return sent, errors
-            fits = matches(title) if name == "DOU" else matches_djinni(title, description)
-            if link in seen or not fits:
-                continue
-            send(CHAT_ID, f"💼 {title}\n{link}")
-            seen.add(link)
-            SEEN_FILE.write_text(json.dumps(sorted(seen)))
-            sent += 1
-            time.sleep(1)
+        print(f"{query}: свіжих {len(jobs)}", flush=True)
+        for title, link, description, details, date in jobs:
+            if link not in seen and matches(title, description):
+                place = "віддалено" if extra == REMOTE else "Львів"
+                day = f"{date[8:10]}.{date[5:7]}"
+                found[link] = (date, f"💼 {title}\n{details}\nФормат: {place} · від {day}\n{link}")
+    sent = 0
+    for link, (date, text) in sorted(found.items(), key=lambda x: x[1][0], reverse=True)[:MAX_PER_CHECK]:
+        send(CHAT_ID, text)
+        seen.add(link)
+        SEEN_FILE.write_text(json.dumps(sorted(seen)))
+        sent += 1
+        time.sleep(1)
     return sent, errors
 
 
@@ -163,7 +165,7 @@ def handle(update, seen):
             report += "\nНе відповіли:\n" + "\n".join(errors)
         send(CHAT_ID, report)
     else:
-        send(CHAT_ID, "Я надсилаю нові вакансії з DOU та Djinni. /check — перевірити зараз.")
+        send(CHAT_ID, "Я надсилаю нові вакансії з Robota.ua. /check — перевірити зараз.")
 
 
 def main():
